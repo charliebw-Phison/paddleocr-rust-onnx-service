@@ -577,18 +577,27 @@ fn decode_ctc(data: &[f32], shape: &[i64], dict: &[String]) -> anyhow::Result<Re
     Ok(RecResult { text, score })
 }
 
+/// Sorts boxes top to bottom, and left to right within a row.
+///
+/// Rows are split first and then sorted by x. Doing both in one comparison
+/// ("same row if within 10 px") is not a consistent order, and `sort_by`
+/// panics on such comparisons.
 fn sort_boxes(boxes: &mut [DetBox]) {
-    boxes.sort_by(|a, b| {
-        let ay = avg_y(&a.points);
-        let by = avg_y(&b.points);
-        if (ay - by).abs() > 10.0 {
-            ay.partial_cmp(&by).unwrap_or(Ordering::Equal)
-        } else {
-            min_x(&a.points)
-                .partial_cmp(&min_x(&b.points))
-                .unwrap_or(Ordering::Equal)
-        }
-    });
+    const ROW_TOLERANCE: f32 = 10.0;
+
+    boxes.sort_by(|a, b| avg_y(&a.points).total_cmp(&avg_y(&b.points)));
+
+    let mut start = 0;
+    while start < boxes.len() {
+        let row_y = avg_y(&boxes[start].points);
+        let len = boxes[start..]
+            .iter()
+            .take_while(|b| avg_y(&b.points) - row_y <= ROW_TOLERANCE)
+            .count()
+            .max(1);
+        boxes[start..start + len].sort_by(|a, b| min_x(&a.points).total_cmp(&min_x(&b.points)));
+        start += len;
+    }
 }
 
 fn argmax(values: &[f32]) -> (usize, f32) {
@@ -792,6 +801,37 @@ mod tests {
         assert_eq!(min_x(&boxes[0].points), 10.0);
         assert_eq!(min_x(&boxes[1].points), 5.0);
         assert_eq!(min_x(&boxes[2].points), 50.0);
+    }
+
+    fn box_at(x: f32, y: f32) -> DetBox {
+        DetBox {
+            points: [[x, y], [x + 8.0, y], [x + 8.0, y + 8.0], [x, y + 8.0]],
+            score: 1.0,
+        }
+    }
+
+    // Boxes a few pixels apart vertically used to give the sort a contradictory
+    // order (a < b, b < c, c < a), which makes `sort_by` panic.
+    #[test]
+    fn sorts_dense_boxes_without_panicking() {
+        let mut seed = 1u32;
+        let mut next = |limit: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) % limit) as f32
+        };
+        for _ in 0..200 {
+            let mut boxes: Vec<_> = (0..300).map(|_| box_at(next(1000), next(200))).collect();
+            sort_boxes(&mut boxes);
+            assert_eq!(boxes.len(), 300);
+        }
+    }
+
+    #[test]
+    fn groups_rows_from_their_first_box() {
+        let mut boxes = vec![box_at(30.0, 0.0), box_at(20.0, 8.0), box_at(10.0, 16.0)];
+        sort_boxes(&mut boxes);
+        let xs: Vec<_> = boxes.iter().map(|b| min_x(&b.points)).collect();
+        assert_eq!(xs, [20.0, 30.0, 10.0]);
     }
 
     #[test]

@@ -3,7 +3,7 @@ mod ocr;
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     time::Instant,
 };
 
@@ -192,10 +192,9 @@ async fn ocr(
         .to_rgb8();
     let (image_width, image_height) = image.dimensions();
 
-    let mut engine = state
-        .engine
-        .lock()
-        .map_err(|_| ApiError::internal(anyhow::anyhow!("OCR engine mutex poisoned")))?;
+    // The engine keeps no per-image state, so a panic on one image must not
+    // make every later request fail.
+    let mut engine = state.engine.lock().unwrap_or_else(PoisonError::into_inner);
     let lines = engine.predict(&image).map_err(ApiError::internal)?;
     let text = lines
         .iter()
